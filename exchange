@@ -1,0 +1,243 @@
+#!/usr/bin/env php
+<?php
+
+// URL to fetch exchange rates from European Central Bank
+// This should be done once per day, or when explicitly requested
+$rates_url = 'https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml';
+
+// Path to the local cache file for exchange rates
+// ~/.cache/exchange_rates.xml
+$cache_file = getenv('HOME') . '/.cache/exchange_rates.xml';
+
+function fetch_rates() {
+	global $rates_url, $cache_file;
+	$xml_data = file_get_contents($rates_url);
+	if ($xml_data === false) {
+		fwrite(STDERR, "Error fetching exchange rates from $rates_url\n");
+		exit(1);
+	}
+
+	file_put_contents($cache_file, $xml_data);
+}
+
+function should_update_rates() {
+	global $cache_file;
+	if (!file_exists($cache_file)) {
+		return true;
+	}
+	$mod_time = filemtime($cache_file);
+	if ($mod_time === false) {
+		return true;
+	}
+	// Update if older than 24 hours
+	return (time() - $mod_time) > 86400;
+}
+
+function parse_rates() {
+	global $cache_file;
+	if (should_update_rates() === true) {
+		fetch_rates();
+	}
+
+	$xml_data = file_get_contents($cache_file);
+	if ($xml_data === false) {
+		fwrite(STDERR, "Error reading cache file $cache_file\n");
+		exit(1);
+	}
+
+	// Try SimpleXML first and handle common namespace layouts
+	libxml_use_internal_errors(true);
+	$xml = simplexml_load_string($xml_data);
+	if ($xml !== false) {
+		$rates = ['EUR' => 1.0];
+
+		// Try the namespaced form: <gesmes:Envelope> ... <Cube><Cube time="...">...
+		$namespaces = $xml->getNamespaces(true);
+		if (isset($namespaces['gesmes'])) {
+			$gesmes = $xml->children($namespaces['gesmes']);
+			if ($gesmes && isset($gesmes->Cube->Cube)) {
+				$cube = $gesmes->Cube->Cube;
+			}
+		}
+
+		// Try default (no gesmes) form: <Envelope> <Cube> <Cube time="..."> ...
+		if (!isset($cube) && isset($xml->Cube->Cube)) {
+			$cube = $xml->Cube->Cube;
+		}
+
+		if (isset($cube)) {
+			foreach ($cube->Cube as $rate) {
+				$currency = (string)$rate['currency'];
+				$value = (float)$rate['rate'];
+				if ($currency !== '') {
+					$rates[$currency] = $value;
+				}
+			}
+			return $rates;
+		}
+	}
+
+	// Fallback: parse with DOM + namespace-agnostic XPath using local-name()
+	libxml_clear_errors();
+	$dom = new DOMDocument();
+	libxml_use_internal_errors(true);
+	if (!@$dom->loadXML($xml_data)) {
+		fwrite(STDERR, "Error parsing XML data\n");
+		exit(1);
+	}
+	$xpath = new DOMXPath($dom);
+	// Select Cube elements that are the innermost currency entries: Envelope/Cube/Cube/Cube
+	$nodes = $xpath->query('//*[local-name()="Cube"]/*[local-name()="Cube"]/*[local-name()="Cube"]');
+
+	$rates = ['EUR' => 1.0];
+	if ($nodes !== false && $nodes->length > 0) {
+		foreach ($nodes as $node) {
+			$currencyAttr = $node->attributes->getNamedItem('currency');
+			$rateAttr = $node->attributes->getNamedItem('rate');
+			if ($currencyAttr && $rateAttr) {
+				$rates[$currencyAttr->nodeValue] = (float)$rateAttr->nodeValue;
+			}
+		}
+		return $rates;
+	}
+
+	fwrite(STDERR, "No rate entries found in XML\n");
+	exit(1);
+}
+
+function convert_currency($amount, $from, $to) {
+	$rates = parse_rates();
+
+	$from = strtoupper($from);
+	$to = strtoupper($to);
+
+	if (!isset($rates[$from])) {
+		fwrite(STDERR, "Unknown currency: $from\n");
+		exit(1);
+	}
+
+	if (!isset($rates[$to])) {
+		fwrite(STDERR, "Unknown currency: $to\n");
+		exit(1);
+	}
+
+	// Convert amount to EUR first, then to target currency
+	$amount_in_eur = $amount / $rates[$from];
+	$converted_amount = $amount_in_eur * $rates[$to];
+	return $converted_amount;
+}
+
+// Command line interface
+
+function print_help($exit_code = 0) {
+	global $argv;
+	$help_text = <<<EOT
+Usage: {$argv[0]} [options]
+Options:
+  -f, --from <currency>   Source currency code (default: USD)
+  -t, --to <currency>     Target currency code
+  -p, --pull              Fetch latest exchange rates from ECB
+  -l, --list              List available currencies
+  -h, --help              Show this help message
+Examples:
+  {$argv[0]} -f USD -t EUR 100    Convert 100 USD to EUR
+  {$argv[0]} --pull               Fetch latest exchange rates
+  {$argv[0]} --list               List available currencies
+EOT;
+	echo $help_text . "\n";
+	exit($exit_code);
+}
+
+// Getopt
+$options = getopt('f:t:plh', ['from:', 'to:', 'pull', 'list', 'help']);
+
+// Collect non-option arguments as amount
+$non_option_args = [];
+$argc = count($argv);
+
+for ($i = 1; $i < $argc; $i++) {
+	$arg = $argv[$i];
+
+	// End of options marker
+	if ($arg === '--') {
+		for ($j = $i + 1; $j < $argc; $j++) {
+			$non_option_args[] = $argv[$j];
+		}
+		break;
+	}
+
+	// Long option --name or --name=value, or --name value
+	if (strpos($arg, '--') === 0) {
+		if (strpos($arg, '-') === false) {
+			$name = substr($arg, 2);
+			if (in_array($name, ['from', 'to'])) {
+				$i++; // Skip next arg as it's the value
+			}
+		}
+		continue;
+	}
+
+	// Short options: -fValue, -f Value, or combined like -ft
+	if (strpos($arg, '-') === 0 && strlen($arg) > 1) {
+		$rest = substr($arg, 1);
+		// Handle -fValue (value concatenated)
+		$first = $rest[0];
+		if (in_array($first, ['f', 't'])) {
+			if (strlen($rest) === 1) {
+				$i++; // Skip next arg as it's the value
+			}
+			// else: -fValue already consumed
+			continue;
+		}
+		// Combined short flags, no values, skip
+		continue;
+	}
+
+	$non_option_args[] = $arg;
+}
+
+if (isset($options['h']) || isset($options['help'])) {
+	print_help();
+}
+
+$from_currency = $options['f'] ?? $options['from'] ?? 'USD';
+$to_currency = $options['t'] ?? $options['to'] ?? 'USD';
+$pull = isset($options['p']) || isset($options['pull']);
+$list = isset($options['l']) || isset($options['list']);
+
+if ($pull) {
+	fetch_rates();
+	echo "Exchange rates updated from ECB.\n";
+	exit(0);
+}
+
+if ($list) {
+	$rates = parse_rates();
+	ksort($rates);
+	echo "Available currencies:\n";
+	foreach (array_keys($rates) as $currency) {
+		echo "  $currency\n";
+	}
+	exit(0);
+}
+
+// If a non-option argument is provided, treat it as the amount
+// If not, try to read from stdin
+$amount = $non_option_args[0] ?? null;
+if ($amount === null) {
+	$stdin = trim(fgets(STDIN));
+	if ($stdin === '') {
+		fwrite(STDERR, "Error: No amount specified.\n");
+		print_help(1);
+	}
+	$amount = $stdin;
+}
+
+if (!is_numeric($amount)) {
+	fwrite(STDERR, "Error: Amount must be a number.\n");
+	print_help(1);
+}
+
+$amount = (float)$amount;
+$converted = convert_currency($amount, $from_currency, $to_currency);
+echo $converted.PHP_EOL;
