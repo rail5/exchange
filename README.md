@@ -1,6 +1,6 @@
 # exchange
 
-Small PHP command-line utility to convert between currencies **locally** using cached exchange rates from the European Central Bank.
+Small command-line utility to convert between currencies **locally** using cached exchange rates from the European Central Bank.
 
 By default, exchange rates will be updated if the cache file is older than 24 hours. You can force an update with the `--pull` option.
 
