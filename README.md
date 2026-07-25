@@ -4,7 +4,7 @@ Small command-line utility to convert between currencies using cached exchange r
 
 By default, exchange rates will be updated if the cache file is older than 24 hours. You can force an update with the `--pull` option.
 
-Once exchange rates are cached, conversions are done entirely locally without any network requests.
+Once exchange rates are cached, conversions are done entirely locally without any network requests for 24 hours, at which point the latest rates are re-fetched. Queries never leave the local machine.
 
 ## Options
 
